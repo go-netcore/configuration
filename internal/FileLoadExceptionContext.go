@@ -4,16 +4,15 @@
 
 package internal
 
-import "github.com/go-netcore/abs/configuration"
-
 type FileLoadExceptionContext struct {
-	_provider *configuration.FileProvider
-	_error    any
-	_ignore   bool
+	_name string
+	_err  error
 }
 
-func (t *FileLoadExceptionContext) Provider() *configuration.FileProvider { return t._provider }
+func NewFileLoadExceptionContext(name string, err error) *FileLoadExceptionContext {
+	return &FileLoadExceptionContext{_name: name, _err: err}
+}
 
-func (t *FileLoadExceptionContext) Error() any { return t._error }
+func (t *FileLoadExceptionContext) Name() string { return t._name }
 
-func (t *FileLoadExceptionContext) Ignore() bool { return t._ignore }
+func (t *FileLoadExceptionContext) Error() error { return t._err }

@@ -27,6 +27,9 @@ func (t *JsonConfigurationSource) Ctor__(basePath string, optional, reload bool)
 }
 
 func (t *JsonConfigurationSource) Build(builder configuration.IConfigurationBuilder) configuration.IConfigurationProvider {
+	if builder == nil {
+		panic("configuration builder cannot be nil")
+	}
 	t.FileProvider().Set(t)
 	t.EnsureDefaults(builder)
 	provider := core.New[*JsonConfigurationProvider](t)

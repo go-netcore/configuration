@@ -4,52 +4,114 @@
 
 package configuration
 
-import "github.com/go-netcore/abs/configuration"
+import (
+	"fmt"
+	"sync"
+
+	"github.com/go-netcore/abs/configuration"
+)
 
 type Root struct {
-	_kv        map[string]any
-	_providers map[string]configuration.IConfigurationProvider
+	_locker      sync.RWMutex
+	_values      map[string]any
+	_overrides   map[string]any
+	_providers   []configuration.IConfigurationProvider
+	_providerMap map[string]configuration.IConfigurationProvider
 }
 
-func (t *Root) Ctor() {}
+func (t *Root) Ctor() {
+	t._values = make(map[string]any)
+	t._overrides = make(map[string]any)
+	t._providers = make([]configuration.IConfigurationProvider, 0)
+	t._providerMap = make(map[string]configuration.IConfigurationProvider)
+}
 
 func (t *Root) Ctor_(providers []configuration.IConfigurationProvider, properties map[string]any) {
-	t._kv = properties
-	t._providers = make(map[string]configuration.IConfigurationProvider)
+	t.Ctor()
 	if providers == nil {
-		panic("argument is null")
+		panic("configuration providers cannot be nil")
 	}
+	t._providers = append(t._providers, providers...)
 	for _, provider := range providers {
-		if provider.Name() != "" {
-			t._providers[provider.Name()] = provider
+		if provider == nil {
+			panic("configuration provider cannot be nil")
 		}
+		if provider.Name() != "" {
+			t._providerMap[provider.Name()] = provider
+		}
+	}
+	for key, value := range properties {
+		if key == watcherProperty {
+			continue
+		}
+		t._values[key] = value
 	}
 }
 
-func (t *Root) Get(key string) any { return t._kv[key] }
+func (t *Root) Get(key string) any {
+	t._locker.RLock()
+	if value, ok := t._overrides[key]; ok {
+		t._locker.RUnlock()
+		return value
+	}
+	value, ok := t._values[key]
+	providers := t._providers
+	t._locker.RUnlock()
+	if ok {
+		return value
+	}
 
-func (t *Root) Set(key string, value any) { t._kv[key] = value }
+	for index := len(providers) - 1; index >= 0; index-- {
+		if providerValue, exists := providers[index].TryGet(key); exists {
+			return providerValue
+		}
+	}
+	return nil
+}
+
+func (t *Root) Set(key string, value any) {
+	t._locker.Lock()
+	defer t._locker.Unlock()
+	if text, ok := value.(string); ok {
+		for _, provider := range t._providers {
+			provider.Set(key, text)
+		}
+	}
+	t._overrides[key] = value
+}
 
 func (t *Root) Provider(name string) configuration.IConfigurationProvider {
-	return t._providers[name]
+	t._locker.RLock()
+	defer t._locker.RUnlock()
+	return t._providerMap[name]
 }
 
 func (t *Root) Providers() map[string]configuration.IConfigurationProvider {
-	return t._providers
+	t._locker.RLock()
+	defer t._locker.RUnlock()
+	providers := make(map[string]configuration.IConfigurationProvider, len(t._providerMap))
+	for name, provider := range t._providerMap {
+		providers[name] = provider
+	}
+	return providers
 }
 
 func (t *Root) ConnectionString() string {
-	for _, v := range t._providers {
-		r := v.GetSection("ConnectionString")
-		if r != nil {
-			return r.Value()
-		}
+	value := t.Get("ConnectionString")
+	if value == nil {
+		return ""
 	}
-	return ""
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return fmt.Sprint(value)
 }
 
 func (t *Root) Reload() {
-	for _, provider := range t._providers {
+	t._locker.RLock()
+	providers := append([]configuration.IConfigurationProvider(nil), t._providers...)
+	t._locker.RUnlock()
+	for _, provider := range providers {
 		provider.Load()
 	}
 }

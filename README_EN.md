@@ -16,8 +16,8 @@
 ## Requirements
 
 - Go 1.21 or later.
-- `github.com/go-netcore/abs v1.0.2` or a compatible version.
-- `github.com/go-netcore/core v1.0.2` or a compatible version.
+- `github.com/go-netcore/abs v1.0.3` or a compatible version.
+- `github.com/go-netcore/core v1.0.4` or a compatible version.
 
 ## Installation
 
@@ -76,21 +76,24 @@ For string values, `Root.Set` also writes the value to every provider; non-strin
 
 - `AddJsonFile(path, optional, reloadOnChange)` loads a JSON file.
 - `AddJsonFileByFactory` configures a custom file source during Build.
-- `ReloadDelay` controls the polling interval for reloads and defaults to five seconds.
+- `ReloadDelay` controls the file-status polling interval and defaults to five seconds. It is the check interval, not a debounce delay after a change.
 - `SetFileLoadExceptionHandler` receives file-load and reload errors.
 - `Provider(name)` resolves a provider by configuration-file name; `GetSection` supports nested navigation and object binding.
-- `Close` stops the shared file watcher. Calling `Build` again after Close restarts watching.
+- `Close` stops the shared watcher and reload worker. Each `Builder` can successfully build once and cannot be built again after Close.
 
 ## Reload and Errors
 
-- A required file (`optional=false`) panics on its first load failure; a missing optional file is allowed at startup.
-- First-load errors invoke the configured error handler. Reload errors are logged and keep the last successfully loaded snapshot.
+- A required file (`optional=false`) panics on its first load failure and leaves the `Builder` in a non-retryable failed state; a missing optional file is allowed at startup.
+- First-load errors invoke the configured error handler synchronously after Build releases its build lock. Reload errors are processed asynchronously by a dedicated serial worker, logged, and keep the last successfully loaded snapshot.
 - A source-specific error handler takes precedence over the builder-level handler.
 - File watching is polling-based and compares modification time and file size. Same-size rewrites within a very short interval may be missed.
+- Watcher callbacks only perform a non-blocking enqueue. They never load configuration or invoke user handlers, and a handler panic does not stop later reloads.
 
 ## Concurrency and Lifetime
 
-`Builder` protects construction, property, and watch state with internal locks. `Properties()` returns a snapshot; concurrent writes must use `SetProperty`. `Root.Get`, `Set`, `Provider`, `Providers`, and `Reload` may be called concurrently. `Close` and `Build` are serialized.
+`Builder` protects construction, property, and watch state with internal locks. `Properties()` returns a snapshot; concurrent writes must use `SetProperty`. `Root.Get`, `Set`, `Provider`, and `Providers` may be called concurrently. `Root.Reload` enqueues providers on the same serial worker used for file reloads, so returning from Reload does not mean loading has completed. `Close` and `Build` are serialized.
+
+The `Builder` lifecycle is `Created -> Building -> Built/Failed -> Closed`. Each instance permits exactly one successful `Build`; another `Build` in the `Built`, `Failed`, or `Closed` state panics. A fatal first-load failure immediately stops the watcher and reload worker and leaves the instance marked `Failed`. `Close` is idempotent, does not revive a failed instance, and does not wait for an in-flight user error handler. Pending reloads are discarded and logged during shutdown.
 
 Callers should treat configuration values as read-only snapshots. Provider reads copy nested maps and slices; code must not rely on object identity or on values surviving reloads as the same object.
 
@@ -98,7 +101,7 @@ Callers should treat configuration values as read-only snapshots. Provider reads
 
 - JSON files have no configured size limit, and duplicate keys retain the standard library's last-value-wins behavior.
 - `IConfigurationRoot` has no independent Close contract; the file watcher is stopped through `Builder.Close`.
-- Multiple Build calls reuse the same providers; old and new roots observe subsequent provider reloads.
+- `ReloadDelay` must be configured before `Build`; changing it afterwards does not alter the active watcher interval.
 
 ## Documentation
 

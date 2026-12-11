@@ -11,14 +11,15 @@
 //
 // # Requirements
 //
-// Go 1.21 or later, github.com/go-netcore/abs v1.0.2 or a compatible version,
-// and github.com/go-netcore/core v1.0.2 or a compatible version are required.
+// Go 1.21 or later, github.com/go-netcore/abs v1.0.3 or a compatible version,
+// and github.com/go-netcore/core v1.0.4 or a compatible version are required.
 //
 // # How to build
 //
 // The Builder struct is a default implementation of IConfigurationBuilder.
-// It is safe to call Build more than once; existing sources and providers are
-// reused and newly added sources appear in the next built Root.
+// Each Builder permits exactly one successful Build. A successful instance can
+// be closed, but it cannot be rebuilt; a fatal first-load failure is also a
+// terminal state.
 //
 //	builder := core.New[*Builder]()
 //	defer builder.Close()
@@ -42,12 +43,17 @@
 //
 // # Reload and errors
 //
-// When reloadOnChange is true, Builder registers the source with its shared
-// file watcher. Reload errors are reported through the source error handler,
-// then through the builder-level handler. A required source fails fast on its
-// first load; a failed reload keeps the last successfully loaded configuration
-// snapshot. Call Builder.Close when the builder and its shared file watcher are
-// no longer needed. Build may be called again after Close.
+// ReloadDelay is the file-status polling interval, not a debounce applied after
+// a change. When reloadOnChange is true, Builder registers the source with its
+// shared polling watcher. Watcher callbacks only enqueue providers; a dedicated
+// serial worker loads configuration and reports reload errors through the source
+// handler, then through the builder-level handler. A required source reports its
+// first-load failure after Build releases its lock and then panics. The Builder
+// stops its watcher and reload worker and enters a non-retryable failed state;
+// a failed reload keeps the last successfully loaded configuration snapshot.
+// Call Builder.Close when the builder and its shared file watcher are no longer
+// needed. Close is idempotent, does not wait for an in-flight user handler, and
+// does not make a closed or failed Builder buildable again.
 //
 // # Concurrency
 //

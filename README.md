@@ -16,8 +16,8 @@
 ## 使用要求
 
 - Go 1.21 或更高版本。
-- `github.com/go-netcore/abs v1.0.2` 或兼容版本。
-- `github.com/go-netcore/core v1.0.2` 或兼容版本。
+- `github.com/go-netcore/abs v1.0.3` 或兼容版本。
+- `github.com/go-netcore/core v1.0.4` 或兼容版本。
 
 ## 安装
 
@@ -76,21 +76,24 @@ func main() {
 
 - `AddJsonFile(path, optional, reloadOnChange)` 加载 JSON 文件。
 - `AddJsonFileByFactory` 在构建时配置自定义文件源。
-- `ReloadDelay` 设置文件轮询重载延迟，默认 5 秒。
+- `ReloadDelay` 设置文件状态轮询周期，默认 5 秒；它表示每隔多久检查一次文件，不是变更后的防抖延迟。
 - `SetFileLoadExceptionHandler` 统一接收文件加载和重载错误。
 - `Provider(name)` 按配置文件名取得 provider，`GetSection` 支持嵌套节点和对象绑定。
-- `Close` 停止共享文件监听器；关闭后可再次调用 `Build` 重新注册监听。
+- `Close` 停止共享文件监听器和重载 worker；每个 `Builder` 只能成功 `Build` 一次，关闭后不可再次 `Build`。
 
 ## 重载与错误处理
 
-- `optional=false` 的必需文件首次加载失败会 panic；`optional=true` 的缺失文件允许启动。
-- 首次加载失败会触发错误处理器；重载失败会记录错误并保留最后一次成功加载的配置快照。
+- `optional=false` 的必需文件首次加载失败会 panic，并把 `Builder` 置为不可重试的失败终态；`optional=true` 的缺失文件允许启动。
+- 首次加载失败会在 `Build` 释放构建锁后同步触发错误处理器；重载失败由独立串行 worker 异步记录并保留最后一次成功加载的配置快照。
 - source 自带的错误处理器优先于 builder 级处理器。
 - 文件监听采用轮询，只比较修改时间和文件大小；极短间隔内同大小改写可能无法识别。
+- watcher 回调只做非阻塞入队，不执行加载或用户处理器；单个重载处理器 panic 不会终止后续重载。
 
 ## 并发与生命周期
 
-`Builder` 的构建、属性和监听状态由内部锁保护；`Properties()` 返回快照，并发写入应使用 `SetProperty`。`Root` 的 `Get`、`Set`、`Provider`、`Providers` 和 `Reload` 可并发调用。`Close` 与 `Build` 串行执行。
+`Builder` 的构建、属性和监听状态由内部锁保护；`Properties()` 返回快照，并发写入应使用 `SetProperty`。`Root` 的 `Get`、`Set`、`Provider` 和 `Providers` 可并发调用；`Root.Reload` 将 provider 放入与文件重载相同的串行 worker，调用返回不代表加载已经完成。`Close` 与 `Build` 串行执行。
+
+`Builder` 的生命周期是 `Created -> Building -> Built/Failed -> Closed`。每个实例只允许成功 `Build` 一次；`Built`、`Failed` 或 `Closed` 状态下再次 `Build` 都会 panic。首次必需源加载失败会立即停止 watcher 和重载 worker，并将实例标记为 `Failed`。`Close` 可重复调用，但不会把 `Failed` 恢复为可构建状态，也不会等待正在执行的用户错误处理器；关闭期间尚未处理的重载会被丢弃并记录数量。
 
 调用方应把配置值视为只读快照。provider 返回的嵌套 map 和 slice 已经复制，不应依赖其身份或跨 reload 保持同一对象。
 
@@ -98,7 +101,7 @@ func main() {
 
 - JSON 配置未设置文件大小上限，重复键保持标准库“后者覆盖”语义。
 - `IConfigurationRoot` 没有独立 `Close` 契约，文件监听器通过 `Builder.Close` 停止。
-- 多次 `Build` 会复用同一 provider；旧 Root 与新 Root 会观察到 provider 的后续 reload。
+- `ReloadDelay` 应在 `Build` 前设置；`Build` 后修改不会改变当前 watcher 的轮询周期。
 
 ## 文档
 

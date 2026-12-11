@@ -33,6 +33,20 @@ func (t *JsonConfigurationSource) Build(builder configuration.IConfigurationBuil
 	t.FileProvider().Set(t)
 	t.EnsureDefaults(builder)
 	provider := core.New[*JsonConfigurationProvider](t)
-	provider.Load()
+	if err := provider.LoadWithError(); err != nil {
+		fatal := !t.Optional().Get() && !provider.Loaded()
+		if receiver, ok := builder.(interface {
+			RegisterInitialLoadError(configuration.IConfigurationSource, error, bool)
+		}); ok {
+			receiver.RegisterInitialLoadError(t, err, fatal)
+			return provider
+		}
+
+		provider.reportError(err)
+		if fatal {
+			panic(loadFailed + ": " + t.Path().Get() + ": " + err.Error())
+		}
+		provider.Logger.Error("%s: %s: %s", loadFailed, t.Path().Get(), err.Error())
+	}
 	return provider
 }

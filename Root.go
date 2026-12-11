@@ -17,6 +17,7 @@ type Root struct {
 	_overrides   map[string]any
 	_providers   []configuration.IConfigurationProvider
 	_providerMap map[string]configuration.IConfigurationProvider
+	_reload      func(configuration.IConfigurationProvider)
 }
 
 func (t *Root) Ctor() {
@@ -107,11 +108,20 @@ func (t *Root) ConnectionString() string {
 	return fmt.Sprint(value)
 }
 
+// Reload enqueues every provider on the Builder-owned serial reload worker.
+// Reload returns after enqueueing; callers must observe configuration values or
+// their own readiness signal to know that reloads have completed. A Root built
+// without a Builder falls back to synchronous provider.Load calls.
 func (t *Root) Reload() {
 	t._locker.RLock()
 	providers := append([]configuration.IConfigurationProvider(nil), t._providers...)
+	reload := t._reload
 	t._locker.RUnlock()
 	for _, provider := range providers {
+		if reload != nil {
+			reload(provider)
+			continue
+		}
 		provider.Load()
 	}
 }

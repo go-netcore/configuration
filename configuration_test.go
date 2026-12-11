@@ -47,17 +47,24 @@ func writeFile(t *testing.T, path, content string) {
 
 func replaceFile(t *testing.T, path, content string) {
 	t.Helper()
+	if err := replaceFileResult(path, content); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func replaceFileResult(path, content string) error {
 	temporary := path + ".tmp"
 	if err := os.WriteFile(temporary, []byte(content), 0o600); err != nil {
-		t.Fatalf("write %s: %v", temporary, err)
+		return fmt.Errorf("write %s: %w", temporary, err)
 	}
 	modification := time.Now().Add(time.Duration(writeSequence.Add(1)) * time.Second)
 	if err := os.Chtimes(temporary, modification, modification); err != nil {
-		t.Fatalf("set modification time for %s: %v", temporary, err)
+		return fmt.Errorf("set modification time for %s: %w", temporary, err)
 	}
 	if err := os.Rename(temporary, path); err != nil {
-		t.Fatalf("replace %s: %v", path, err)
+		return fmt.Errorf("replace %s: %w", path, err)
 	}
+	return nil
 }
 
 func waitFor(t *testing.T, condition func() bool, description string) {
@@ -70,6 +77,14 @@ func waitFor(t *testing.T, condition func() bool, description string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", description)
+}
+
+func recoverPanic(action func()) (recovered any) {
+	defer func() {
+		recovered = recover()
+	}()
+	action()
+	return nil
 }
 
 func TestRootMergesProvidersAndBuilderProperties(t *testing.T) {
@@ -207,7 +222,7 @@ func TestBuilderPropertiesAreSnapshots(t *testing.T) {
 	}
 }
 
-func TestBuilderPropertiesConcurrentSetAndBuild(t *testing.T) {
+func TestBuilderPropertiesConcurrentSetBeforeBuild(t *testing.T) {
 	builder := coreBuilder()
 	builder.AddJsonFile("missing.json", true, false)
 
@@ -222,10 +237,14 @@ func TestBuilderPropertiesConcurrentSetAndBuild(t *testing.T) {
 	go func() {
 		defer wait.Done()
 		for index := 0; index < 1000; index++ {
-			_ = builder.Build()
+			_ = builder.ReloadDelay().Get()
 		}
 	}()
 	wait.Wait()
+	root := builder.Build()
+	if root == nil {
+		t.Fatal("Build returned nil Root")
+	}
 }
 
 func TestMixedSourceAddOrderIsPreserved(t *testing.T) {
@@ -260,50 +279,66 @@ func TestJsonSourceAddedAfterDirectSourceWins(t *testing.T) {
 	}
 }
 
-func TestBuilderReusesSourcesProvidersAndWatchers(t *testing.T) {
+func TestBuilderRejectsSecondBuild(t *testing.T) {
 	directory := t.TempDir()
 	writeFile(t, filepath.Join(directory, "app.json"), `{"value":"initial"}`)
 
 	builder := newBuilder(t, directory)
 	builder.AddJsonFile("app.json", false, false)
-	first := builder.Build()
-	firstProvider := first.Provider("app.json")
-	builder.SetProperty("late", "setting")
-	second := builder.Build()
-
-	if got := len(builder.Sources()); got != 1 {
-		t.Fatalf("Sources() length = %d, want 1", got)
+	root := builder.Build()
+	if root == nil {
+		t.Fatal("Build returned nil Root")
 	}
-	if got := len(second.Providers()); got != 1 {
-		t.Fatalf("Providers() length after second Build = %d, want 1", got)
-	}
-	if second.Provider("app.json") != firstProvider {
-		t.Fatal("second Build rebuilt the provider instead of reusing it")
-	}
-	if first.Get("late") != nil {
-		t.Fatal("first Root observed a property added after it was built")
-	}
-	if got := second.Get("late"); got != "setting" {
-		t.Fatalf("second Root late property = %v, want setting", got)
+	if recovered := recoverPanic(func() { builder.Build() }); recovered == nil {
+		t.Fatal("second Build did not panic")
 	}
 }
 
-func TestBuildAfterAddingSourceIncludesOnlyNewProviderInNewRoot(t *testing.T) {
+func TestConcurrentBuildAllowsOnlyOneRoot(t *testing.T) {
+	directory := t.TempDir()
+	writeFile(t, filepath.Join(directory, "app.json"), `{"value":"initial"}`)
+
+	builder := newBuilder(t, directory)
+	builder.AddJsonFile("app.json", false, false)
+
+	var successes, failures atomic.Int64
+	start := make(chan struct{})
+	var wait sync.WaitGroup
+	for index := 0; index < 8; index++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			<-start
+			if recovered := recoverPanic(func() { builder.Build() }); recovered != nil {
+				failures.Add(1)
+				return
+			}
+			successes.Add(1)
+		}()
+	}
+	close(start)
+	wait.Wait()
+
+	if got := successes.Load(); got != 1 {
+		t.Fatalf("successful Build calls = %d, want 1", got)
+	}
+	if got := failures.Load(); got != 7 {
+		t.Fatalf("panicking Build calls = %d, want 7", got)
+	}
+}
+
+func TestBuildUsesAllSourcesAddedBeforeBuild(t *testing.T) {
 	directory := t.TempDir()
 	writeFile(t, filepath.Join(directory, "one.json"), `{"one":"1"}`)
 	writeFile(t, filepath.Join(directory, "two.json"), `{"two":"2"}`)
 
 	builder := newBuilder(t, directory)
 	builder.AddJsonFile("one.json", false, false)
-	first := builder.Build()
 	builder.AddJsonFile("two.json", false, false)
-	second := builder.Build()
+	root := builder.Build()
 
-	if len(first.Providers()) != 1 || first.Get("two") != nil {
-		t.Fatal("first Root unexpectedly contains the source added later")
-	}
-	if len(second.Providers()) != 2 || second.Get("two") != "2" {
-		t.Fatal("second Root does not contain the source added after first Build")
+	if len(root.Providers()) != 2 || root.Get("two") != "2" {
+		t.Fatal("Root does not contain both sources added before Build")
 	}
 }
 
@@ -329,15 +364,15 @@ func TestRequiredMissingFilePanicsAndReportsError(t *testing.T) {
 	})
 	builder.AddJsonFile("missing.json", false, false)
 
-	defer func() {
-		if recover() == nil {
-			t.Fatal("Build did not panic for a required missing file")
-		}
-		if captured == nil {
-			t.Fatal("missing required file did not invoke the load error handler")
-		}
-	}()
-	builder.Build()
+	if recovered := recoverPanic(func() { builder.Build() }); recovered == nil {
+		t.Fatal("Build did not panic for a required missing file")
+	}
+	if captured == nil {
+		t.Fatal("missing required file did not invoke the load error handler")
+	}
+	if recovered := recoverPanic(func() { builder.Build() }); recovered == nil {
+		t.Fatal("second Build after a fatal load failure did not panic")
+	}
 }
 
 func TestSourceHandlerTakesPrecedenceOverGlobalHandler(t *testing.T) {
@@ -375,12 +410,12 @@ func TestMalformedAndTrailingJsonPanics(t *testing.T) {
 			writeFile(t, filepath.Join(directory, "app.json"), content)
 			builder := newBuilder(t, directory)
 			builder.AddJsonFile("app.json", false, false)
-			defer func() {
-				if recover() == nil {
-					t.Fatal("Build did not panic for invalid JSON")
-				}
-			}()
-			builder.Build()
+			if recovered := recoverPanic(func() { builder.Build() }); recovered == nil {
+				t.Fatal("Build did not panic for invalid JSON")
+			}
+			if recovered := recoverPanic(func() { builder.Build() }); recovered == nil {
+				t.Fatal("second Build after invalid JSON did not panic")
+			}
 		})
 	}
 }
@@ -400,6 +435,52 @@ func TestOptionalMissingFileBecomesAvailableAfterReload(t *testing.T) {
 
 	replaceFile(t, filepath.Join(directory, "late.json"), `{"value":"appeared"}`)
 	waitFor(t, func() bool { return root.Get("value") == "appeared" }, "optional file to be loaded after creation")
+}
+
+func TestInitialLoadErrorIsReportedOnce(t *testing.T) {
+	builder := newBuilder(t, t.TempDir())
+	var reports atomic.Int64
+	builder.SetFileLoadExceptionHandler(func(absconfiguration.IFileLoadExceptionContext) {
+		reports.Add(1)
+	})
+	builder.AddJsonFile("missing.json", true, false)
+	builder.Build()
+
+	if got := reports.Load(); got != 1 {
+		t.Fatalf("initial load error reports = %d, want 1", got)
+	}
+}
+
+func TestInitialLoadErrorHandlerCanCloseBuilder(t *testing.T) {
+	builder := newBuilder(t, t.TempDir())
+	closed := make(chan error, 1)
+	builder.SetFileLoadExceptionHandler(func(absconfiguration.IFileLoadExceptionContext) {
+		closed <- builder.Close()
+	})
+	builder.AddJsonFile("missing.json", false, false)
+
+	buildResult := make(chan any, 1)
+	go func() {
+		buildResult <- recoverPanic(func() { builder.Build() })
+	}()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close() from initial load handler: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial load handler deadlocked while calling Close")
+	}
+
+	select {
+	case recovered := <-buildResult:
+		if recovered == nil {
+			t.Fatal("Build did not panic for a required missing file")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Build did not finish after the initial load handler called Close")
+	}
 }
 
 func TestReloadOnChangeKeepsLastGoodConfiguration(t *testing.T) {
@@ -432,10 +513,211 @@ func TestReloadOnChangeKeepsLastGoodConfiguration(t *testing.T) {
 	}
 }
 
-func TestBuildAfterCloseRestartsReloadWatcher(t *testing.T) {
+func TestRootReloadUsesWorkerAndReportsErrors(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "app.json")
 	writeFile(t, path, `{"value":"one"}`)
+
+	builder := newBuilder(t, directory)
+	errors := make(chan absconfiguration.IFileLoadExceptionContext, 1)
+	builder.SetFileLoadExceptionHandler(func(context absconfiguration.IFileLoadExceptionContext) {
+		select {
+		case errors <- context:
+		default:
+		}
+	})
+	builder.AddJsonFile("app.json", false, false)
+	root := builder.Build()
+
+	replaceFile(t, path, `{"value":"two"}`)
+	root.Reload()
+	waitFor(t, func() bool { return root.Get("value") == "two" }, "manual root reload")
+
+	replaceFile(t, path, `{"value":}`)
+	root.Reload()
+	select {
+	case <-errors:
+	case <-time.After(3 * time.Second):
+		t.Fatal("manual root reload did not report an error")
+	}
+	if got := root.Get("value"); got != "two" {
+		t.Fatalf("manual reload kept value %v, want last-good value two", got)
+	}
+}
+
+func TestReloadErrorHandlerCanCloseBuilder(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "app.json")
+	writeFile(t, path, `{"value":"one"}`)
+
+	builder := newBuilder(t, directory)
+	closed := make(chan error, 1)
+	builder.SetFileLoadExceptionHandler(func(absconfiguration.IFileLoadExceptionContext) {
+		closed <- builder.Close()
+	})
+	builder.AddJsonFile("app.json", false, true)
+	builder.Build()
+
+	replaceFile(t, path, `{"value":}`)
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close() from reload handler: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload handler deadlocked while calling Close")
+	}
+}
+
+func TestReloadHandlerPanicDoesNotStopWorker(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "app.json")
+	writeFile(t, path, `{"value":"one"}`)
+
+	builder := newBuilder(t, directory)
+	var reports atomic.Int64
+	builder.SetFileLoadExceptionHandler(func(absconfiguration.IFileLoadExceptionContext) {
+		if reports.Add(1) == 1 {
+			panic("reload handler failure")
+		}
+	})
+	builder.AddJsonFile("app.json", false, true)
+	root := builder.Build()
+
+	replaceFile(t, path, `{"value":}`)
+	waitFor(t, func() bool { return reports.Load() == 1 }, "first reload error handler")
+
+	replaceFile(t, path, `{"value":"recovered"}`)
+	waitFor(t, func() bool { return root.Get("value") == "recovered" }, "reload after handler panic")
+
+	replaceFile(t, path, `{"value":}`)
+	waitFor(t, func() bool { return reports.Load() == 2 }, "second reload error handler")
+}
+
+func TestReloadKeepsFinalStateWhenHandlerBlocks(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "app.json")
+	writeFile(t, path, `{"value":"one"}`)
+
+	builder := newBuilder(t, directory)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	builder.SetFileLoadExceptionHandler(func(absconfiguration.IFileLoadExceptionContext) {
+		once.Do(func() { close(entered) })
+		<-release
+	})
+	builder.AddJsonFile("app.json", false, true)
+	root := builder.Build()
+
+	replaceFile(t, path, `{"value":}`)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload error handler was not entered")
+	}
+
+	replaceFile(t, path, `{"value":"intermediate"}`)
+	replaceFile(t, path, `{"value":"final"}`)
+	close(release)
+
+	waitFor(t, func() bool { return root.Get("value") == "final" }, "final state after coalesced reload")
+}
+
+func TestCloseDoesNotWaitForBlockedReloadHandler(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "app.json")
+	writeFile(t, path, `{"value":"one"}`)
+
+	builder := newBuilder(t, directory)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	handlerDone := make(chan struct{})
+	builder.SetFileLoadExceptionHandler(func(absconfiguration.IFileLoadExceptionContext) {
+		defer close(handlerDone)
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	})
+	builder.AddJsonFile("app.json", false, true)
+	builder.Build()
+
+	replaceFile(t, path, `{"value":}`)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload error handler was not entered")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- builder.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for a blocked reload handler")
+	}
+	close(release)
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked reload handler did not exit")
+	}
+}
+
+func TestConcurrentCloseIsIdempotent(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "app.json")
+	writeFile(t, path, `{"value":"initial"}`)
+
+	builder := newBuilder(t, directory)
+	builder.AddJsonFile("app.json", false, true)
+	builder.Build()
+
+	var wait sync.WaitGroup
+	writeErrors := make(chan error, 1)
+	wait.Add(2)
+	go func() {
+		defer wait.Done()
+		for index := 0; index < 50; index++ {
+			content := `{"value":"valid"}`
+			if index%2 == 1 {
+				content = `{"value":}`
+			}
+			if err := replaceFileResult(path, content); err != nil {
+				select {
+				case writeErrors <- err:
+				default:
+				}
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wait.Done()
+		for index := 0; index < 100; index++ {
+			if err := builder.Close(); err != nil {
+				t.Errorf("Close(): %v", err)
+				return
+			}
+		}
+	}()
+	wait.Wait()
+	select {
+	case err := <-writeErrors:
+		t.Fatal(err)
+	default:
+	}
+}
+
+func TestBuildAfterClosePanics(t *testing.T) {
+	directory := t.TempDir()
+	writeFile(t, filepath.Join(directory, "app.json"), `{"value":"one"}`)
 
 	builder := newBuilder(t, directory)
 	builder.AddJsonFile("app.json", false, true)
@@ -443,13 +725,12 @@ func TestBuildAfterCloseRestartsReloadWatcher(t *testing.T) {
 	if err := builder.Close(); err != nil {
 		t.Fatal(err)
 	}
-	root := builder.Build()
-
-	replaceFile(t, path, `{"value":"two"}`)
-	waitFor(t, func() bool { return root.Get("value") == "two" }, "reload watcher to restart after Close")
+	if recovered := recoverPanic(func() { builder.Build() }); recovered == nil {
+		t.Fatal("Build after Close did not panic")
+	}
 }
 
-func TestBuildAfterCloseDoesNotAccumulateReloadCallbacks(t *testing.T) {
+func TestOneFileChangeTriggersOneReloadCallback(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "app.json")
 	writeFile(t, path, `{"value":"one"}`)
@@ -461,10 +742,6 @@ func TestBuildAfterCloseDoesNotAccumulateReloadCallbacks(t *testing.T) {
 	})
 	builder.AddJsonFile("app.json", false, true)
 	_ = builder.Build()
-	if err := builder.Close(); err != nil {
-		t.Fatal(err)
-	}
-	_ = builder.Build()
 
 	replaceFile(t, path, `{"value":}`)
 	waitFor(t, func() bool { return reloads.Load() > 0 }, "reload callback")
@@ -474,7 +751,7 @@ func TestBuildAfterCloseDoesNotAccumulateReloadCallbacks(t *testing.T) {
 	}
 }
 
-func TestRootConcurrentBuildGetSetAndReload(t *testing.T) {
+func TestRootConcurrentGetSetReloadAndClose(t *testing.T) {
 	directory := t.TempDir()
 	writeFile(t, filepath.Join(directory, "app.json"), `{"value":"initial"}`)
 	builder := newBuilder(t, directory)
@@ -496,7 +773,7 @@ func TestRootConcurrentBuildGetSetAndReload(t *testing.T) {
 				case 2:
 					root.Reload()
 				default:
-					_ = builder.Build()
+					_ = builder.Close()
 				}
 			}
 		}(worker)

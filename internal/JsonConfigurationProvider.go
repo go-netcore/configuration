@@ -37,51 +37,78 @@ func (t *JsonConfigurationProvider) Type() string { return t._type }
 
 const loadFailed = "load configuration file failed"
 
-func (t *JsonConfigurationProvider) Load() {
+// LoadWithError reloads the provider and returns the load error to the caller.
+// The provider lock is released before the error is returned, so callers may
+// report it without running user code while the load lock is held.
+func (t *JsonConfigurationProvider) LoadWithError() error {
 	t._loadMu.Lock()
 	defer t._loadMu.Unlock()
 
-	err, fileReported := t.load()
+	// FileSource reports read errors through OnLoadError before returning them.
+	// Suppress that path while loading; the caller owns the single error report
+	// after LoadWithError releases _loadMu.
+	handler := t.Source().OnLoadError().Get()
+	if handler != nil {
+		t.Source().OnLoadError().Set(nil)
+		defer t.Source().OnLoadError().Set(handler)
+	}
+
+	err := t.load()
+	if err != nil {
+		return err
+	}
+	t._loaded = true
+	return nil
+}
+
+// Load is the compatibility entry point for IConfigurationProvider. New code
+// should use LoadWithError so error reporting happens outside the provider lock.
+func (t *JsonConfigurationProvider) Load() {
+	err := t.LoadWithError()
 	if err == nil {
-		t._loaded = true
 		return
 	}
-	if !fileReported {
-		t.reportError(err)
-	}
-	if !t._loaded && !t.Source().Optional().Get() {
+	t.reportError(err)
+	if !t.Loaded() && !t.Source().Optional().Get() {
 		panic(loadFailed + ": " + t._name + ": " + err.Error())
 	}
 	t.Logger.Error("%s: %s: %s", loadFailed, t._name, err.Error())
 }
 
-func (t *JsonConfigurationProvider) load() (error, bool) {
+// Loaded reports whether the provider has a successful configuration snapshot.
+func (t *JsonConfigurationProvider) Loaded() bool {
+	t._loadMu.Lock()
+	defer t._loadMu.Unlock()
+	return t._loaded
+}
+
+func (t *JsonConfigurationProvider) load() error {
 	file, err := t.Source().FileProvider().Get().GetFileInfo()
 	if err != nil {
-		return err, true
+		return err
 	}
 	if file == nil || file.File() == nil {
-		return errors.New("configuration file is nil"), false
+		return errors.New("configuration file is nil")
 	}
 	defer file.File().Close()
 
 	decoder := json.NewDecoder(file.File())
 	var data map[string]any
 	if err = decoder.Decode(&data); err != nil {
-		return err, false
+		return err
 	}
 	if data == nil {
-		return errors.New("configuration root must be a JSON object"), false
+		return errors.New("configuration root must be a JSON object")
 	}
 	var trailing any
 	if err = decoder.Decode(&trailing); err != io.EOF {
 		if err == nil {
-			return errors.New("configuration contains multiple JSON values"), false
+			return errors.New("configuration contains multiple JSON values")
 		}
-		return err, false
+		return err
 	}
 	t.MakeMap(data)
-	return nil, false
+	return nil
 }
 
 func (t *JsonConfigurationProvider) reportError(err error) {

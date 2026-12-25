@@ -1,0 +1,4 @@
+github.com/go-netcore/abs v1.0.8 h1:ix3FCNgg8sHtFCqnbMSfsddYgCkBamrsrUbSQjB9mNQ=
+github.com/go-netcore/abs v1.0.8/go.mod h1:m763aXArZx1DI/6FWhZwN83EOpfCQwzUV3UoUdqwLLg=
+github.com/go-netcore/core v1.0.8 h1:vqt98jsubDFfR98Ow9vKyqPwqBX+FvYYOjlopx3Ud/s=
+github.com/go-netcore/core v1.0.8/go.mod h1:3Eb7PeSKTPJ3LRe/Zt//QQ6cVlZ8qqj+xfc6SadppdE=

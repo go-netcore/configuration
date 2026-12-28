@@ -16,7 +16,7 @@
 ## Requirements
 
 - Go 1.21 or later.
-- `github.com/go-netcore/abs v1.0.8` or a compatible version.
+- `github.com/go-netcore/abs v1.0.9` or a compatible version.
 - `github.com/go-netcore/core v1.0.8` or a compatible version.
 
 ## Installation
